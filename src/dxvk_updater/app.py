@@ -10,13 +10,14 @@ import threading
 import tkinter as tk
 import webbrowser
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
 from . import __version__
-from .engine import Installer
+from .engine import Installer, StaleRestore
 from .game import game_support
 from .model import FILES, RELEASES_URL, UpdaterError
 from .network import FeedClient
@@ -38,6 +39,21 @@ LOG = logging.getLogger("dxvk_updater")
 
 def human_size(size):
     return f"{size / 1024**2:.2f} MB" if size >= 1024**2 else f"{size / 1024:.1f} KB"
+
+
+class KeyboardButton(ctk.CTkButton):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        width, color = self.cget("border_width"), self.cget("border_color")
+        tk.Frame.configure(self, takefocus=lambda path: int(self.cget("state") != "disabled"))
+        tk.Misc.bind(self, "<FocusIn>", lambda event: self.configure(border_width=2, border_color=TEXT))
+        tk.Misc.bind(self, "<FocusOut>", lambda event: self.configure(border_width=width, border_color=color))
+        tk.Misc.bind(self, "<Return>", self._activate)
+        tk.Misc.bind(self, "<space>", self._activate)
+
+    def _activate(self, event):
+        self.invoke()
+        return "break"
 
 
 class App(ctk.CTk):
@@ -72,7 +88,7 @@ class App(ctk.CTk):
                             font=ctk.CTkFont(family="Segoe UI", size=size, weight=weight), **kwargs)
 
     def button(self, parent, text, command, primary=False, **kwargs):
-        return ctk.CTkButton(parent, text=text, command=command, height=42,
+        return KeyboardButton(parent, text=text, command=command, height=42,
                              corner_radius=8, font=ctk.CTkFont("Segoe UI", 13, "bold"),
                              fg_color=CYAN if primary else CARD,
                              hover_color="#8BEFF0" if primary else "#20374B",
@@ -155,7 +171,7 @@ class App(ctk.CTk):
         self.progress.set(0)
         self.progress_text = self.label(progress_area, "Ready", 12, MUTED, anchor="w", wraplength=650)
         self.progress_text.grid(row=1, column=0, sticky="ew")
-        self.details_button = ctk.CTkButton(progress_area, text="Show details", command=self.toggle_details,
+        self.details_button = KeyboardButton(progress_area, text="Show details", command=self.toggle_details,
                                            fg_color="transparent", hover_color=PANEL, text_color=MUTED, width=96, anchor="w")
         self.details_button.grid(row=2, column=0, sticky="w", pady=(8, 0))
         self.logbox = ctk.CTkTextbox(progress_area, height=115, fg_color=PANEL, text_color=MUTED,
@@ -164,7 +180,7 @@ class App(ctk.CTk):
         footer = ctk.CTkFrame(body, fg_color="transparent")
         footer.grid(row=5, column=0, sticky="ew", pady=(12, 0))
         self.label(footer, "Changes are applied only when you choose to update.", 11, MUTED).pack(side="left")
-        ctk.CTkButton(footer, text="GitHub releases ↗", width=115, fg_color="transparent", hover_color=PANEL,
+        KeyboardButton(footer, text="GitHub releases ↗", width=115, fg_color="transparent", hover_color=PANEL,
                       text_color=CYAN, command=lambda: webbrowser.open(RELEASES_URL)).pack(side="right")
         body.bind("<Configure>", lambda event: self._wrap_text(event.width / body._get_widget_scaling()))
         self._buttons()
@@ -221,7 +237,7 @@ class App(ctk.CTk):
         self.update_button.configure(state="normal" if offered else "disabled")
         self.repair_button.configure(state="normal" if ready and not program else "disabled")
         restore = self.status or self.local_status
-        self.restore_button.configure(state="normal" if available and self.game and restore and restore.can_restore else "disabled",
+        self.restore_button.configure(state="normal" if (available or self.operation == "feeds") and self.game and restore and restore.can_restore else "disabled",
                                       text="Undo restore" if restore and restore.undo_restore else "Restore previous update")
         self.later_button.configure(state="normal" if offered else "disabled")
 
@@ -238,14 +254,27 @@ class App(ctk.CTk):
         self.operation = operation
         self.cancel.clear()
         self._buttons()
+        events = self.events
         def work():
             try:
                 result = function()
-                self.events.put(("done", (operation, result)))
+                events.put(("done", (operation, result)))
             except Exception as exc:
                 LOG.exception("Operation failed: %s", operation)
-                self.events.put(("error", str(exc)))
-        threading.Thread(target=work, name="dxvk-worker", daemon=False).start()
+                events.put(("error", str(exc)))
+        threading.Thread(target=work, name="dxvk-worker", daemon=operation == "feeds").start()
+
+    def _cancel_feeds(self):
+        if self.busy and self.operation == "feeds":
+            self.cancel.set()
+            # Detached network work can finish only into its original queue.
+            self.events = queue.Queue()
+            self.cancel = threading.Event()
+            self.operation = None
+            self.busy = False
+            self._buttons()
+            return True
+        return False
 
     def _poll(self):
         try:
@@ -257,10 +286,12 @@ class App(ctk.CTk):
                     if fraction is not None:
                         self.progress.set(fraction)
                     self._log(message)
-                elif kind == "local_status":
+                elif kind in ("local_status", "restore_changed"):
                     self.local_status = value
                     self.status = value
-                    if value.repair_id:
+                    if kind == "restore_changed":
+                        self._render()
+                    if value and value.repair_id:
                         self._log(f"Pre-repair backup: {self.game / '.dxvk-updater' / 'transactions' / value.repair_id / 'before'}")
                 elif kind == "game_info":
                     self.game_info = value
@@ -268,6 +299,18 @@ class App(ctk.CTk):
                 elif kind == "done":
                     self.busy = False
                     operation, result = value
+                    if operation in ("local", "feeds") and self.closing:
+                        self.destroy()
+                        return
+                    if operation == "local":
+                        self._fetch_feeds(*result)
+                        continue
+                    if operation == "feeds":
+                        engine, manifest, program, error = result
+                        if engine and manifest:
+                            self._run("check", partial(self._compare, engine, manifest, program))
+                            continue
+                        operation, result = "check", (manifest, self.local_status, program, error)
                     if operation == "check":
                         self.manifest, self.status, self.program, self.check_error = result
                         self.local_status = self.status
@@ -417,39 +460,46 @@ class App(ctk.CTk):
         self.available_date.configure(text="Connecting to GitHub")
         self.progress.set(0)
         def work():
+            try:
+                if game:
+                    engine = Installer(game, None, self.emit)
+                    self.events.put(("game_info", game_support(game)))
+                    self.events.put(("local_status", engine.check()))
+                    return engine, ""
+            except (OSError, UpdaterError) as exc:
+                self.emit(f"Could not check the game folder: {exc}")
+                return None, str(exc)
+            return None, ""
+        self._run("local", work)
+
+    def _fetch_feeds(self, engine, error):
+        cancel, events = self.cancel, self.events
+        def work():
             client = FeedClient()
             try:
-                engine, status, error = None, None, ""
-                try:
-                    if game:
-                        engine = Installer(game, client, self.emit)
-                        status = engine.check()
-                        self.events.put(("local_status", status))
-                        self.events.put(("game_info", game_support(game)))
-                except (OSError, UpdaterError) as exc:
-                    engine, error = None, str(exc)
-                    self.emit(f"Could not check the game folder: {exc}")
                 program = None
                 try:
                     program = fetch_program(client)
                 except (OSError, UpdaterError) as exc:
-                    self.emit(f"Program update check unavailable: {exc}")
-                if game and engine is None:
-                    return None, None, program, error
-                self.emit("Checking the latest published patch…")
+                    events.put(("progress", (f"Program update check unavailable: {exc}", None)))
+                if error or cancel.is_set():
+                    return engine, None, program, error
+                events.put(("progress", ("Checking the latest published patch…", None)))
                 try:
                     manifest = client.fetch_manifest()
                 except (OSError, UpdaterError) as exc:
-                    manifest, error = None, str(exc)
-                else:
-                    try:
-                        status = engine.check(manifest) if engine else None
-                    except (OSError, UpdaterError) as exc:
-                        manifest, status, error = None, None, str(exc)
-                return manifest, status, program, error
+                    return engine, None, program, str(exc)
+                return engine, manifest, program, ""
             finally:
                 client.close()
-        self._run("check", work)
+        self._run("feeds", work)
+
+    @staticmethod
+    def _compare(engine, manifest, program):
+        try:
+            return manifest, engine.check(manifest), program, ""
+        except (OSError, UpdaterError) as exc:
+            return None, None, program, str(exc)
 
     def update(self):
         if self._program_offered():
@@ -483,13 +533,26 @@ class App(ctk.CTk):
         if not self.game:
             return
         status = self.status or self.local_status
-        undo = bool(status and status.undo_restore)
+        if not status or not status.can_restore:
+            return
+        undo = status.undo_restore
+        interrupted = self._cancel_feeds()
         if not messagebox.askyesno("Undo restore?" if undo else "Restore the previous patch?", "Restore the saved file state? Your current affected files will be backed up so this action can be undone. Repairs retain a separate backup.", parent=self):
+            if interrupted:
+                self.check()
             return
         game, manifest = self.game, self.manifest
         def work():
             engine = Installer(game, None, self.emit)
-            engine.restore()
+            try:
+                engine.restore(expected=status)
+            except StaleRestore:
+                refreshed = None
+                try:
+                    refreshed = engine.check(manifest)
+                finally:
+                    self.events.put(("restore_changed", refreshed))
+                raise
             return engine.check(manifest)
         self._run("undo_restore" if undo else "restore", work)
 
@@ -516,6 +579,7 @@ class App(ctk.CTk):
         self.details_button.configure(text="Hide details" if self.details_visible else "Show details")
 
     def _close(self):
+        self._cancel_feeds()
         if self.busy:
             self.closing = True
             self.cancel.set()

@@ -1,12 +1,16 @@
 from pathlib import Path
 import errno
 import hashlib
+import json
+import os
 import struct
+import subprocess
+import sys
 
 import pytest
 
 import dxvk_updater.engine as module
-from dxvk_updater.engine import Installer
+from dxvk_updater.engine import Installer, StaleRestore
 from dxvk_updater.model import FILES, UpdaterError, make_manifest
 from dxvk_updater.storage import Store
 
@@ -30,6 +34,92 @@ def test_clean_install_restore_and_redo(game, client, manifest, payloads):
     assert all(value is None for value in snapshot(game).values())
     engine.restore()
     assert snapshot(game) == payloads
+
+
+def test_missing_state_preserves_restore_and_repair_backup(game, client, manifest):
+    engine = installer(game, client)
+    (game / "dxvk.conf").write_bytes(b"original configuration")
+    engine.install(manifest)
+    (game / "dxvk.conf").write_bytes(b"local edits before repair")
+    engine.install(manifest, repair=True)
+    state = engine.store.state()
+    engine.store.state_path.unlink()
+    for operation in (lambda: engine.check(manifest), lambda: engine.install(manifest), engine.recover):
+        with pytest.raises(UpdaterError, match="backup records remain"):
+            operation()
+        assert not engine.store.state_path.exists()
+        for point, content in (("restore_id", b"original configuration"), ("repair_id", b"local edits before repair")):
+            assert (engine.store.tx_path(state[point]) / "before" / "dxvk.conf").read_bytes() == content
+
+
+def test_restore_rechecks_displayed_point_under_lock(game, client, manifest, payloads):
+    engine = installer(game, client)
+    other = installer(game, client)
+    engine.install(manifest)
+    old = engine.check()
+    payloads["dxvk.conf"] = b"dxvk.hud = fps"
+    updated = make_manifest("b" * 40, payloads, "New revision")
+    other.install(updated)
+    with pytest.raises(StaleRestore):
+        engine.restore(expected=old)
+    assert snapshot(game) == payloads
+    displayed = engine.check()
+    other.restore(expected=displayed)
+    with pytest.raises(StaleRestore):
+        engine.restore(expected=displayed)
+    assert engine.check().undo_restore
+    assert (game / "dxvk.conf").read_bytes() != payloads["dxvk.conf"]
+    engine.restore(expected=engine.check())
+    assert snapshot(game) == payloads
+
+
+@pytest.mark.parametrize("phase", ["install", "rollback"])
+def test_hard_exit_before_game_file_rename_recovers_temp(game, client, manifest, payloads, phase):
+    engine = installer(game, client)
+    engine.install(manifest)
+    before = engine.store.state()
+    target = game / "dxvk.conf"
+    original = target.read_bytes()
+    payloads["dxvk.conf"] = b"dxvk.hud = fps"
+    updated = make_manifest("b" * 40, payloads, "Test config update")
+    unrelated = game / ".dxvk-writing-player-file"
+    unrelated.write_bytes(b"unrelated")
+    process = subprocess.run([sys.executable, "-c", """
+import os
+import sys
+from pathlib import Path
+from dxvk_updater.engine import Installer
+from dxvk_updater.model import Manifest
+
+game = Path(sys.argv[1])
+target = game / "dxvk.conf"
+class Client:
+    def download(self, manifest, file, path, progress, cancelled):
+        assert file.name == target.name
+        path.write_bytes(b"dxvk.hud = fps")
+engine = Installer(game, Client(), game_guard=lambda root: None)
+replace = os.replace
+def interrupt(source, destination):
+    if destination == target and (sys.argv[2] == "install" or target.read_bytes() == b"dxvk.hud = fps"):
+        os._exit(43)
+    replace(source, destination)
+def fail_commit(state):
+    raise OSError("Exercise rollback after replacement")
+os.replace = interrupt
+engine.store.save_state = fail_commit
+engine.install(Manifest.parse(sys.argv[3]))
+""", str(game), phase, json.dumps(updated.to_dict())],
+                             env={**os.environ, "PYTHONPATH": str(Path(module.__file__).resolve().parents[1])},
+                             capture_output=True, timeout=30)
+    assert process.returncode == 43, process.stderr
+    assert engine.store.journal_path.is_file()
+    assert list(engine.store.transactions.rglob(".dxvk-writing-*"))
+    engine.recover()
+    assert target.read_bytes() == original
+    assert list(game.glob(".dxvk-writing-*")) == [unrelated]
+    assert list(engine.store.transactions.iterdir()) == [engine.store.tx_path(before["restore_id"])]
+    assert engine.store.state() == before
+    assert not engine.store.journal_path.exists()
 
 
 def test_adopts_matching_manual_install_without_replacement(game, client, manifest, payloads):
@@ -142,12 +232,12 @@ def test_replacement_failure_rolls_back_every_file(game, client, manifest, monke
     before = snapshot(game)
     original = module.atomic_copy
     failed = False
-    def fail_once(source, target):
+    def fail_once(source, target, **kwargs):
         nonlocal failed
         if target == game / "dxvk.conf" and not failed:
             failed = True
             raise PermissionError("injected lock")
-        original(source, target)
+        original(source, target, **kwargs)
     monkeypatch.setattr(module, "atomic_copy", fail_once)
     with pytest.raises(UpdaterError, match="previous files were restored"):
         installer(game, client).install(manifest)
@@ -159,10 +249,10 @@ def test_crash_mid_install_recovers_offline(game, client, manifest, monkeypatch)
     (game / "d3d9.dll").write_bytes(b"original")
     before = snapshot(game)
     original = module.atomic_copy
-    def interrupt(source, target):
+    def interrupt(source, target, **kwargs):
         if target == game / "dxvk.conf":
             raise KeyboardInterrupt("simulated process termination")
-        original(source, target)
+        original(source, target, **kwargs)
     monkeypatch.setattr(module, "atomic_copy", interrupt)
     with pytest.raises(KeyboardInterrupt):
         installer(game, client).install(manifest)
@@ -298,10 +388,10 @@ def test_backup_failure_discards_unstarted_transaction(game, client, manifest, m
 def test_rollback_cleanup_failure_does_not_report_incomplete_recovery(game, client, manifest, monkeypatch):
     engine = installer(game, client)
     original = module.atomic_copy
-    def fail_install(source, target):
+    def fail_install(source, target, **kwargs):
         if target == game / "dxvk.conf":
             raise PermissionError("locked")
-        original(source, target)
+        original(source, target, **kwargs)
     def fail_cleanup(transaction):
         raise PermissionError("cleanup locked")
     monkeypatch.setattr(module, "atomic_copy", fail_install)
@@ -364,10 +454,10 @@ def test_disk_full_rollback_skips_already_restored_cache(game, client, payloads,
         result = original_prepare(*args)
         prepared = True
         return result
-    def limited_copy(source, target):
+    def limited_copy(source, target, **kwargs):
         if prepared and target.parent == game and source.stat().st_size > 64 * 1024:
             raise OSError(errno.ENOSPC, "64 KiB free after backups")
-        original_copy(source, target)
+        original_copy(source, target, **kwargs)
     monkeypatch.setattr(engine, "_prepare", prepare)
     monkeypatch.setattr(module, "atomic_copy", limited_copy)
     with pytest.raises(UpdaterError, match="previous files were restored"):
@@ -402,10 +492,10 @@ def test_reopen_cleans_prejournal_backups_and_partial_temp_files(game, client, m
 def test_failed_recovery_keeps_backups_until_game_closes(game, client, manifest, monkeypatch):
     engine = installer(game, client)
     original_copy = module.atomic_copy
-    def crash(source, target):
+    def crash(source, target, **kwargs):
         if target == game / "dxvk.conf":
             raise KeyboardInterrupt("after first replacement")
-        original_copy(source, target)
+        original_copy(source, target, **kwargs)
     monkeypatch.setattr(module, "atomic_copy", crash)
     with pytest.raises(KeyboardInterrupt):
         engine.install(manifest)
@@ -484,12 +574,12 @@ def test_failed_repair_preserves_both_previous_checkpoints(game, client, manifes
     old_state = engine.store.state()
     real_copy = module.atomic_copy
     failed = False
-    def fail(source, target):
+    def fail(source, target, **kwargs):
         nonlocal failed
         if target == game / "dxvk.conf" and not failed:
             failed = True
             raise PermissionError("locked")
-        real_copy(source, target)
+        real_copy(source, target, **kwargs)
     monkeypatch.setattr(module, "atomic_copy", fail)
     with pytest.raises(UpdaterError, match="previous files were restored"):
         engine.install(manifest, repair=True)
@@ -504,10 +594,10 @@ def test_interrupted_legacy_journal_recovers_before_state_migration(game, client
     (game / "d3d9.dll").write_bytes(b"original wrapper")
     before = snapshot(game)
     original_copy = module.atomic_copy
-    def crash(source, target):
+    def crash(source, target, **kwargs):
         if target == game / "dxvk.conf":
             raise KeyboardInterrupt()
-        original_copy(source, target)
+        original_copy(source, target, **kwargs)
     monkeypatch.setattr(module, "atomic_copy", crash)
     with pytest.raises(KeyboardInterrupt):
         engine.install(manifest)

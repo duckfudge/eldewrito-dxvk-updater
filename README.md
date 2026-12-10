@@ -58,12 +58,13 @@ cross-account UAC, and gameplay with the published patch remain unverified.
 ## Publishing
 
 Stage all three patch files and `patch-notes.json` on a branch, then merge to
-patch `main`. Notes contain exactly `title` and `summary`. Push, scheduled
-30-minute, and manual workflows validate the entire patch before publishing.
+patch `main`. Notes contain exactly `title` and `summary`. The patch repository
+validates the entire patch on relevant pushes, every 30 minutes, and on demand.
 Documentation/notes-only commits do not create patch revisions. The one-time
 schema upgrade preserves an unchanged patch's content ID and publication date.
-GitHub may delay schedules or disable them after 60 days of repository inactivity;
-the patch repository also has an independent push-only publisher.
+Select **Validate patch** in the patch repository's **Publish DXVK updates**
+workflow for a dry run. GitHub may delay schedules or disable them after 60 days of
+repository inactivity.
 
 Schema-2 `updates/manifest.json` records a human title, notes, publication date,
 source commit, minimum updater version, content-derived patch ID, and each file's
@@ -113,8 +114,8 @@ extract the latest ZIP into a fresh folder if recovery fails and retain the old
 folder/cache. Fresh installations of 1.1.2 or later use the corrected helper on subsequent updates.
 
 HTTPS and hashes protect transport integrity; feeds are not independently signed.
-GitHub and publishing-secret access determine who can publish trusted updates.
+The patch repository grants publishing access through its Actions workflow.
 Network/install work uses worker threads and queued UI messages. Logs remain local.
 
-See [publishing and maintenance](docs/MAINTENANCE.md) for credentials, releases,
+See [publishing and maintenance](docs/MAINTENANCE.md) for workflow permissions, releases,
 failed workflows, recovery, and reverting a patch.

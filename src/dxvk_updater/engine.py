@@ -6,8 +6,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .model import FILES, Manifest, UpdaterError, read_json, sha256_file
-from .storage import (Store, atomic_copy, atomic_json, ensure_game_closed,
+from .storage import (ID_PATTERN, Store, atomic_copy, atomic_json, ensure_game_closed,
                       safe_regular, validate_backup, validate_state)
+
+
+class StaleRestore(UpdaterError):
+    """The restore point changed after the player viewed it."""
 
 
 @dataclass(frozen=True)
@@ -20,6 +24,7 @@ class Status:
     undo_restore: bool = False
     suppressed: bool = False
     repair_id: str | None = None
+    restore_id: str | None = None
 
 
 class Installer:
@@ -63,7 +68,7 @@ class Installer:
             if entry["existed"]:
                 if target.exists() and target.stat().st_size == entry["size"] and sha256_file(target) == entry["sha256"]:
                     continue
-                atomic_copy(folder / entry["name"], target)
+                atomic_copy(folder / entry["name"], target, temp_dir=folder)
             else:
                 target.unlink(missing_ok=True)
         self.store.save_state(record["before_state"])
@@ -81,29 +86,31 @@ class Installer:
 
     def _recover(self):
         safe_regular(self.store.journal_path)
-        if not self.store.journal_path.exists():
-            current = self.store.state()
-            self.store.cleanup(self._retained(current))
-            self._migrate(current)
-            return
-        pointer = read_json(self.store.journal_path.read_bytes())
-        if set(pointer) != {"transaction_id"}:
-            raise UpdaterError("The recovery pointer is damaged.")
-        transaction = pointer["transaction_id"]
         current = self.store.state()
-        # A fresh transaction ID in validated installed state is the commit marker.
-        # Completed installation cleanup must not depend on the old backup's health.
-        if current and current["transaction_id"] == transaction:
-            self.store.journal_path.unlink()
-            self.store.cleanup(self._retained(current))
-            self._migrate(current)
-            self.emit("Finished cleanup for the completed update.")
-            return
-        record = self._read_record(transaction)
-        self.emit("Recovering the interrupted update…")
-        self._rollback(record)
-        self._migrate(self.store.state())
-        self.emit("Your previous patch has been restored.")
+        if self.store.journal_path.exists():
+            pointer = read_json(self.store.journal_path.read_bytes())
+            if set(pointer) != {"transaction_id"}:
+                raise UpdaterError("The recovery pointer is damaged.")
+            transaction = pointer["transaction_id"]
+            # A matching commit marker is sufficient even if an old backup was damaged.
+            if current and current["transaction_id"] == transaction:
+                self.store.journal_path.unlink()
+                self.emit("Finished cleanup for the completed update.")
+            else:
+                record = self._read_record(transaction)
+                self.emit("Recovering the interrupted update…")
+                self._rollback(record)
+                current = self.store.state()
+                self.emit("Your previous patch has been restored.")
+        if current is None and any(
+            (self.store.tx_path(entry.name) / "record.json").exists()
+            for entry in self.store.transactions.iterdir() if ID_PATTERN.fullmatch(entry.name)
+        ):
+            raise UpdaterError("Installed patch state is missing but backup records remain. "
+                               "Keep .dxvk-updater intact. Recover installed.json from a matching "
+                               "backup or recover the original files from the transaction backups.")
+        self.store.cleanup(self._retained(current))
+        self._migrate(current)
 
     @staticmethod
     def _retained(state):
@@ -131,7 +138,7 @@ class Installer:
         can_restore = bool(state and state["restore_id"])
         extra = (bool(state and state["undo_restore"]),
                  bool(state and available and state["suppressed_patch"] == available.patch_id),
-                 state["repair_id"] if state else None)
+                 state["repair_id"] if state else None, state["restore_id"] if state else None)
         if available is None:
             return Status("offline", installed, (), repair_files, can_restore, *extra)
         if installed is None:
@@ -209,7 +216,7 @@ class Installer:
                 if source is None:
                     target.unlink(missing_ok=True)
                 else:
-                    atomic_copy(source, target)
+                    atomic_copy(source, target, temp_dir=folder / "before")
             self.store.save_state(record["desired_state"])
         except Exception as exc:
             try:
@@ -277,11 +284,16 @@ class Installer:
                 except (OSError, UpdaterError):
                     pass
 
-    def restore(self):
+    def restore(self, expected: Status | None = None):
         with self.store.lock():
             self._recover()
             self.game_guard(self.store.root)
             current = self.store.state()
+            if expected is not None and (
+                not current or not expected.can_restore or expected.restore_id != current["restore_id"]
+                or expected.undo_restore != current["undo_restore"]
+            ):
+                raise StaleRestore("The restore point changed. Review the current patch and confirm again.")
             if not current or not current["restore_id"]:
                 raise UpdaterError("There is no previous update to restore for this game folder.")
             previous = self._read_record(current["restore_id"])

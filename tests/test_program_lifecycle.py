@@ -78,6 +78,26 @@ def test_running_broker_is_not_collected(staged, monkeypatch):
 
 
 @pytest.mark.parametrize("protected", [False, True])
+def test_cache_cleanup_retries_after_runner_is_unlocked(staged, monkeypatch, protected):
+    copy, job, target = protected_copy(staged, monkeypatch) if protected else (staged[0], staged[0], staged[1])
+    module.save_job(job, module.load_job(job), "committed")
+    monkeypatch.setattr(module, "worker_alive", lambda *a: False)
+    import psutil
+    monkeypatch.setattr(psutil, "process_iter", lambda *a: [])
+    original = Path.unlink
+    def locked(path, *args, **kwargs):
+        if path == copy / "runner" / EXE:
+            raise PermissionError("runner is locked")
+        original(path, *args, **kwargs)
+    with monkeypatch.context() as injected:
+        injected.setattr(Path, "unlink", locked)
+        module.prune_cache(copy.parent, target)
+    assert (copy / ("broker.json" if protected else "job.json")).is_file()
+    module.prune_cache(copy.parent, target)
+    assert not copy.exists()
+
+
+@pytest.mark.parametrize("protected", [False, True])
 def test_saved_runner_finds_interrupted_job_without_loading_target_runtime(staged, monkeypatch, protected):
     copy, job, target = protected_copy(staged, monkeypatch) if protected else (staged[0], staged[0], staged[1])
     module.publish_program_marker(target, job)
@@ -137,13 +157,31 @@ def test_admin_dispatch_stages_without_launching_worker(staged, monkeypatch):
     cache.mkdir()
     monkeypatch.setattr(windows, "admin_cache", lambda **kw: cache)
     monkeypatch.setattr(module, "prune_cache", lambda *a: None)
-    monkeypatch.setattr(module, "program_client", lambda: SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(module, "fetch_program", lambda client: release)
     calls = []
     monkeypatch.setattr(module, "stage_job", lambda *a: calls.append(a))
     monkeypatch.setattr(module, "spawn_helper", lambda *a: pytest.fail("No replacement before handoff"))
     assert module.dispatch(["--program-prepare-admin", "c" * 32, release.version, "0", "0"]) == 0
     assert len(calls) == 1
+    assert not calls[0][5].session.trust_env
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Packaged Windows preparation boundary")
+def test_unelevated_preparation_honors_the_discovery_proxy(staged, monkeypatch):
+    _, target, release = staged
+    monkeypatch.setattr(module.sys, "executable", str(target / EXE))
+    monkeypatch.setattr(module.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(windows, "elevated", lambda: False)
+    monkeypatch.setattr(module, "prune_cache", lambda *a: None)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.setenv("NO_PROXY", "")
+    proxies = []
+    def stage(job, target, release, parent, created, client, emit, cancelled):
+        proxy = client.session.merge_environment_settings(release.download_url(), {}, None, None, None)["proxies"]
+        proxies.append(proxy["https"])
+    monkeypatch.setattr(module, "stage_job", stage)
+    module.prepare_update(release)
+    assert proxies == ["http://proxy.invalid:3128"]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Packaged Windows preparation boundary")
@@ -294,6 +332,29 @@ def test_uac_wait_does_not_consume_broker_work_deadline(staged, monkeypatch):
     monkeypatch.setattr(module.time, "sleep", lambda _: clock.__setitem__(0, clock[0] + 1))
     monkeypatch.setattr(module, "launch", launch)
     monkeypatch.setattr(windows, "run_elevated", approved)
+    module.broker(job)
+    assert launches == [["--program-health", job.name]]
+
+
+def test_broker_keeps_serving_a_slow_live_worker(staged, monkeypatch):
+    job, _, _ = staged
+    data = module.load_job(job)
+    data["phase"] = "applying"
+    clock, launches = [0], []
+    def advance(_):
+        clock[0] += 240
+        if data["phase"] == "applying":
+            data["phase"] = "awaiting_startup"
+    def launch(executable, arguments):
+        launches.append(arguments)
+        data["phase"] = "committed"
+    monkeypatch.setattr(module, "trusted_job", lambda value: value)
+    monkeypatch.setattr(module, "load_job", lambda value: data)
+    monkeypatch.setattr(windows, "elevated", lambda: False)
+    monkeypatch.setattr(module, "worker_alive", lambda *a: True)
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module.time, "sleep", advance)
+    monkeypatch.setattr(module, "launch", launch)
     module.broker(job)
     assert launches == [["--program-health", job.name]]
 

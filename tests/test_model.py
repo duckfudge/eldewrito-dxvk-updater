@@ -1,6 +1,8 @@
 import copy
 import hashlib
 import json
+import os
+from pathlib import Path
 import struct
 
 import pytest
@@ -74,6 +76,27 @@ def test_rejects_64bit_dll(payloads):
     struct.pack_into("<H", dll, 0x84, 0x8664)
     with pytest.raises(UpdaterError, match="32-bit"):
         validate_payload("d3d9.dll", bytes(dll))
+
+
+@pytest.mark.parametrize("offset,fmt,value", [
+    (0x98 + 92, "<I", 0),            # No export directory, despite embedded D3D9 names.
+    (0x240, "<I", 0x1070),           # Both names point to Direct3DCreate9Ex.
+    (0x240, "<I", 0xfffffff0),       # Name outside file-backed sections.
+    (0x250, "<H", 2),                # Out-of-range ordinal.
+    (0x230, "<I", 0),                # Named export with an empty function slot.
+])
+def test_rejects_missing_or_invalid_d3d9_exports(payloads, offset, fmt, value):
+    dll = bytearray(payloads["d3d9.dll"])
+    struct.pack_into(fmt, dll, offset, value)
+    with pytest.raises(UpdaterError, match="Direct3DCreate9"):
+        validate_payload("d3d9.dll", bytes(dll))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Uses the Windows x64 system copy of version.dll")
+def test_rejects_unrelated_32bit_windows_library():
+    version_dll = Path(os.environ["SystemRoot"]) / "SysWOW64" / "version.dll"
+    with pytest.raises(UpdaterError, match="Direct3DCreate9"):
+        validate_payload("d3d9.dll", version_dll.read_bytes())
 
 
 @pytest.mark.parametrize("cut", [160, 512, 1023])

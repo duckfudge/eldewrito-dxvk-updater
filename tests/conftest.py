@@ -28,7 +28,14 @@ def payloads():
     struct.pack_into("<I", dll, 0xD4, 512)  # SizeOfHeaders
     section = 0x98 + 224
     dll[section:section+8] = b".text\0\0\0"
-    struct.pack_into("<II", dll, section + 16, 512, 512)
+    struct.pack_into("<III", dll, section + 12, 0x1000, 512, 512)
+    struct.pack_into("<III", dll, 0x98 + 92, 1, 0x1000, 0x90)
+    struct.pack_into("<5I", dll, 0x200 + 20, 2, 2, 0x1030, 0x1040, 0x1050)
+    struct.pack_into("<2I", dll, 0x230, 0x1100, 0x1110)
+    struct.pack_into("<2I", dll, 0x240, 0x1060, 0x1070)
+    struct.pack_into("<2H", dll, 0x250, 0, 1)
+    dll[0x260:0x270] = b"Direct3DCreate9\0"
+    dll[0x270:0x282] = b"Direct3DCreate9Ex\0"
     return {"d3d9.dll": bytes(dll), "dxvk.conf": b"dxvk.hud = 0\n",
             "eldorado.dxvk-cache": struct.pack("<4sII", b"DXVK", 18, 0)}
 
@@ -59,12 +66,17 @@ def client(payloads):
 
 @pytest.fixture
 def bundle_factory():
-    def create(root, version="1.1.0", content=b"old program"):
+    def create(root, version="1.1.0", content=b"old program", *, with_ca=False):
         root.mkdir(parents=True)
         (root / "_dxvk_updater").mkdir()
         files = {"ElDewritoDXVKUpdater.exe": content,
                  "_dxvk_updater/python313.dll": b"synthetic runtime " + content,
                  "DXVKUpdater-README.txt": b"player documentation"}
+        if with_ca:
+            import certifi
+            from pathlib import Path
+            (root / "_dxvk_updater" / "certifi").mkdir()
+            files["_dxvk_updater/certifi/cacert.pem"] = Path(certifi.where()).read_bytes()
         for name, data in files.items():
             (root / name).write_bytes(data)
         inventory = {"schema_version": 1, "version": version,

@@ -2,20 +2,26 @@
 
 ## Credentials and workflows
 
-Source/workflows: `duckfudge/eldewrito-dxvk-updater` (public, 0BSD).
-Patch files, feeds, and packaged downloads: `duckfudge/eldewrito-dxvk`.
+The public 0BSD repository `duckfudge/eldewrito-dxvk-updater` holds the updater
+and publishing scripts. `duckfudge/eldewrito-dxvk` hosts the patch workflow,
+patch files, feeds, and packaged downloads.
 
-Create a fine-grained token restricted to the patch repository with **Contents:
-read/write**. Store it only as updater Actions secret `PUBLISH_TOKEN`, record its
-expiry privately, and renew before expiry. Never commit or print it. Pull-request
-and fork builds have no publishing access. The patch repository's push publisher
-uses its short-lived `GITHUB_TOKEN` and requires no stored publisher credential.
+The patch repository gives its publishing jobs a short-lived `GITHUB_TOKEN`
+with Contents write access. Only the publish step passes it to the script.
+The updater repository builds and tests with read-only repository access.
 
-The scheduled publisher checks at minutes 17 and 47 each hour; manual runs offer
-a dry run. GitHub can delay schedules or disable them after 60 days of repository
-inactivity. The separate patch push publisher remains available. Concurrency is
-serialized per repository; cross-repository conflicts get three fresh attempts.
+The patch repository's **Publish DXVK updates** checks the patch on relevant pushes
+and at minutes 17 and 47 each hour. For an on-demand run, select **Validate patch**
+to dry-run or **Publish patch** to apply changes. GitHub can
+delay schedules or disable them after 60 days of repository inactivity. Patch
+checks share a concurrency group. Conflicting feed writes get three fresh attempts.
 Feed writes preserve unrelated files and never force-push.
+To validate directly from an updater checkout, run
+`python scripts/publish_patch.py --dry-run`. It uses public, read-only requests.
+When changing the updater or publisher, push the reviewed updater commit and
+wait for **Test and build updater** to pass. Set `UPDATER_SOURCE_SHA` to that
+commit's full SHA in the patch repository's `.github/workflows/publish-patch.yml`.
+Both jobs build or publish from that reviewed source.
 
 ## Publish a patch
 
@@ -32,6 +38,9 @@ Only changed patch contents create patch revisions. Notes/documentation-only
 commits do not republish an unchanged schema-2 patch; edit notes alongside the next
 payload change. Invalid files preserve the previous published feed. The initial
 schema-2 migration preserves an unchanged patch's ID and original publication date.
+A change to the minimum updater version updates the existing patch metadata once
+the required program release is available. The patch keeps its ID, source, notes,
+and publication date.
 Do not edit generated `updates/manifest.json` or `updates/updater.json` manually.
 
 Use the curated x86 DLL; the initial DLL came from release `0525`. Cache formats
@@ -46,8 +55,10 @@ Do not force-push/delete published source history; clients use commit-pinned URL
 2. Run pytest and build on Windows using README commands. Smoke-test the complete
    extracted package, normal replacement/restart, failed startup, crash recovery,
    mixed folders, and administrator-assisted replacement.
-3. Push matching tag `updater-vX.Y.Z`, or run Test and build updater with publish
-   enabled. A tag/version mismatch aborts publication. Builds test Linux/Windows.
+3. After the Linux and Windows CI jobs pass, update the source pin as described
+   above. From the patch repository's **Publish DXVK updates** workflow, select
+   `main` and **Publish updater**. This tests and builds the pinned source on
+   Windows, then publishes its ZIP and checksum under `updater-vX.Y.Z`.
 4. Verify the public ZIP/checksum, program feed, and patch feed, then update the
    player download link if needed. Latest DXVK patch release designation stays unchanged.
 
@@ -55,7 +66,9 @@ The release script audits the ZIP paths, ownership inventory, hashes, runtime,
 source/settings exclusions, and recognizable GitHub credential patterns. This is
 not a general secret scanner. Only ZIP/checksum assets are uploaded, first to a
 draft and then published with `make_latest=false`. GitHub's uploaded asset digest
-must match before the program feed is published. Source links pin `GITHUB_SHA`.
+must match before the program feed is published. The release script verifies
+the checked-out updater commit matches `UPDATER_SOURCE_SHA` and records it in
+the release and program feed.
 The program feed cannot downgrade versions or reuse a version for different bytes.
 
 Existing published assets are never replaced. Retrying after a feed-write failure
@@ -86,7 +99,8 @@ revision until different contents appear; explicit installation remains availabl
 
 ## Failures and recovery
 
-- HTTP 401/403: check token expiry, selected repo, Contents permission, and branch rules.
+- For HTTP 401/403, check the patch repository's Actions settings, the job's
+  Contents permission, and the branch or release rules.
 - Invalid patch: fix the full set and retry. Git LFS pointer text is rejected.
 - Source moved: rerun or wait for the next schedule; a moving source is deferred.
 - Feed conflict: retry after three automatic attempts; the feed is never forced.

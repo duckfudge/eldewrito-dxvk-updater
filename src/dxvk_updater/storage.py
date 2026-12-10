@@ -72,10 +72,12 @@ def atomic_json(path: Path, value: dict):
         temp.unlink(missing_ok=True)
 
 
-def atomic_copy(source: Path, destination: Path):
+def atomic_copy(source: Path, destination: Path, *, temp_dir: Path | None = None):
     safe_regular(source, missing=False)
     safe_regular(destination)
-    fd, temp_name = tempfile.mkstemp(prefix=".dxvk-writing-", dir=destination.parent)
+    if temp_dir is not None:
+        safe_regular(temp_dir, directory=True, missing=False)
+    fd, temp_name = tempfile.mkstemp(prefix=".dxvk-writing-", dir=temp_dir or destination.parent)
     temp = Path(temp_name)
     try:
         with os.fdopen(fd, "wb") as target, source.open("rb") as original:

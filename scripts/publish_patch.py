@@ -41,10 +41,13 @@ def _publish(api, read_file, *, dry_run):
         raise UpdaterError("patch-notes.json must contain a title and summary.")
     payloads = {name: read_file(source, name) for name in FILES}
     manifest = make_manifest(source, payloads, notes["summary"], notes["title"])
-    if prior and prior.patch_id == manifest.patch_id and prior.schema_version == 2:
-        return "unchanged", prior
     if prior and prior.patch_id == manifest.patch_id:
-        manifest = replace(manifest, published_at=prior.published_at)
+        if prior.schema_version == manifest.schema_version:
+            if prior.minimum_updater == manifest.minimum_updater:
+                return "unchanged", prior
+            manifest = replace(prior, minimum_updater=manifest.minimum_updater)
+        else:
+            manifest = replace(manifest, published_at=prior.published_at)
     if api.source_head() != source:
         return "source changed; publication deferred to the next run", manifest
     if dry_run:
@@ -61,7 +64,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     try:
-        outcome, manifest = publish(GitHub(), dry_run=args.dry_run)
+        outcome, manifest = publish(GitHub(anonymous=args.dry_run), dry_run=args.dry_run)
         print(f"{outcome}: {manifest.patch_id[:12]} from {manifest.source_commit[:12]}")
     except Exception as exc:
         print(f"Publication failed: {exc}", file=sys.stderr)

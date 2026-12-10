@@ -1,10 +1,11 @@
-ELDEWRITO DXVK UPDATER 1.1.3
+ELDEWRITO DXVK UPDATER 1.1.4
 
 1. Extract the whole ZIP. Keep _dxvk_updater beside ElDewritoDXVKUpdater.exe.
 2. Run the executable. Python is bundled.
 3. Choose the game folder containing eldorado.exe; a remembered folder is preferred.
 4. Close ElDewrito before installing, repairing, or restoring the patch.
 5. Review the patch name, notes, and changed files before choosing Update now.
+   Use Tab to move between actions and Enter or Space to activate one.
 
 Version 1.0.x users must install this ZIP manually once, preferably in a fresh
 folder. Future program updates ask permission, replace only updater-owned files,

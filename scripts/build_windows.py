@@ -6,6 +6,7 @@ import importlib.metadata
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import struct
 import sys
@@ -13,10 +14,15 @@ import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
+import certifi
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from dxvk_updater import __version__
 from dxvk_updater.bundle import INVENTORY, MAX_MEMBERS, MAX_UNPACKED, MAX_ZIP, extract_bundle, parse_inventory
+
+# emSign ECC Root CA - G3, removed in GHSA-6q48-6c7w-9gw2.
+REVOKED_CA_SHA256 = "86a1ecba089c4a8d3bbe2734c612ba341d813e043cf9e8a862cd5c57a36bbe6b"
 
 
 def build_environment():
@@ -68,7 +74,18 @@ def audit_archive(path):
                         raise ValueError(f"Possible GitHub credential in distribution: {name}")
                     tail = block[-256:]
     with tempfile.TemporaryDirectory(prefix="dxvk-bundle-audit-") as temporary:
-        extract_bundle(path, Path(temporary) / "payload", __version__)
+        payload = Path(temporary) / "payload"
+        extract_bundle(path, payload, __version__)
+        audit_trust_store(payload / "_dxvk_updater" / "certifi" / "cacert.pem")
+
+
+def audit_trust_store(path):
+    if not path.is_file() or path.read_bytes() != Path(certifi.where()).read_bytes():
+        raise ValueError("The packaged HTTPS trust store differs from the pinned certifi bundle")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(cafile=str(path))
+    if any(hashlib.sha256(cert).hexdigest() == REVOKED_CA_SHA256 for cert in context.get_ca_certs(binary_form=True)):
+        raise ValueError("The packaged HTTPS trust store contains the revoked emSign root")
 
 
 def write_inventory(bundle):

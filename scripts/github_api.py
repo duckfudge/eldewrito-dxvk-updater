@@ -17,10 +17,10 @@ class APIError(UpdaterError):
 
 
 class GitHub:
-    def __init__(self, token=None):
-        self.token = token or os.environ.get("PUBLISH_TOKEN")
-        if not self.token:
-            raise UpdaterError("Set the private Actions secret PUBLISH_TOKEN before publishing.")
+    def __init__(self, token=None, *, anonymous=False):
+        self.token = None if anonymous else token or os.environ.get("PUBLISH_TOKEN")
+        if not self.token and not anonymous:
+            raise UpdaterError("The publishing step requires its repository Actions token in PUBLISH_TOKEN.")
 
     def call(self, method, path, payload=None, *, binary=None, content_type="application/json"):
         if not path.startswith("/") or ".." in path:
@@ -28,18 +28,21 @@ class GitHub:
         body = binary if binary is not None else json.dumps(payload).encode() if payload is not None else None
         host = "https://uploads.github.com" if binary is not None else "https://api.github.com"
         request = urllib.request.Request(host + path, data=body, method=method,
-                                         headers={"Authorization": f"Bearer {self.token}",
-                                                  "User-Agent": "ElDewrito-DXVK-Publisher",
+                                         headers={"User-Agent": "ElDewrito-DXVK-Publisher",
                                                   "Accept": "application/vnd.github+json",
                                                   "X-GitHub-Api-Version": "2022-11-28",
                                                   "Content-Type": content_type})
+        if self.token:
+            request.add_header("Authorization", f"Bearer {self.token}")
+        elif method != "GET":
+            raise UpdaterError("Anonymous validation only permits GET requests.")
         try:
             with urllib.request.urlopen(request, timeout=120 if binary else 30) as response:
                 data = response.read()
                 return json.loads(data) if data else None
         except urllib.error.HTTPError as exc:
             # Never include headers or raw responses in CI logs.
-            raise APIError(exc.code, f"GitHub API {method} request failed (HTTP {exc.code}). Check repository permissions and branch rules.") from None
+            raise APIError(exc.code, f"GitHub API {method} {path.partition('?')[0]} failed (HTTP {exc.code}). Check repository permissions and branch rules.") from None
 
     def source_head(self):
         return self.call("GET", f"/repos/{REPOSITORY}/commits/main")["sha"]

@@ -50,12 +50,55 @@ def test_first_publish(payloads):
     assert api.writes == [(manifest, None)]
 
 
+def test_anonymous_dry_run_cannot_send_credentials_or_write(monkeypatch):
+    import io
+    from scripts import github_api
+
+    def read(request, **kwargs):
+        assert request.get_method() == "GET"
+        assert not request.has_header("Authorization")
+        return io.BytesIO(b'{"sha":"abc"}')
+
+    monkeypatch.setenv("PUBLISH_TOKEN", "unused-test-credential")
+    monkeypatch.setattr(github_api.urllib.request, "urlopen", read)
+    api = github_api.GitHub(anonymous=True)
+    assert api.source_head() == "abc"
+    with pytest.raises(UpdaterError, match="only permits GET"):
+        api.call("POST", "/repos/duckfudge/eldewrito-dxvk/git/refs")
+
+
 def test_documentation_commit_does_not_publish(payloads, manifest):
     api = API(manifest)
     api.head = "c" * 40
     status, result = publish(api, source(payloads))
     assert status == "unchanged"
     assert api.writes == []
+
+
+def test_minimum_updater_change_preserves_patch_revision(payloads, manifest):
+    from dataclasses import replace
+    prior = replace(manifest, minimum_updater="1.0.0")
+    api = API(prior)
+    api.head = "c" * 40
+    status, candidate = publish(api, source(payloads), dry_run=True)
+    assert status == "validated (dry run)" and candidate == manifest
+    assert not api.writes
+    status, result = publish(api, source(payloads))
+    assert status == "published" and result == manifest
+    assert api.writes == [(manifest, "b" * 40)]
+    api.prior = result
+    assert publish(api, source(payloads)) == ("unchanged", result)
+    assert len(api.writes) == 1
+
+
+def test_minimum_updater_change_waits_for_available_program(payloads, manifest):
+    from dataclasses import replace
+    api = API(replace(manifest, minimum_updater="1.0.0"))
+    program = json.loads(api.read_feed_file("updater.json", api.feed_head()))
+    api.read_feed_file = lambda *_: dict(program, version="1.0.0")
+    outcome, _ = publish(api, source(payloads))
+    assert "waiting" in outcome
+    assert not api.writes
 
 
 def test_changed_file_and_manual_dry_run(payloads, manifest):
@@ -157,10 +200,15 @@ def test_release_audit_still_checks_crc_without_second_scan(tmp_path):
 def release_files(tmp_path, monkeypatch, bundle_factory, zip_bundle):
     import hashlib
     from dxvk_updater import __version__
-    monkeypatch.setenv("GITHUB_SHA", "a" * 40)
+    from scripts import publish_release
+    monkeypatch.setenv("GITHUB_REPOSITORY", "duckfudge/eldewrito-dxvk")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("GITHUB_SHA", "c" * 40)  # The workflow runs in the patch repository.
     monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    monkeypatch.setenv("UPDATER_SOURCE_SHA", "a" * 40)
+    monkeypatch.setattr(publish_release.subprocess, "check_output", lambda *args, **kwargs: "a" * 40 + "\n")
     archive = tmp_path / f"ElDewritoDXVKUpdater-{__version__}-windows-x64.zip"
-    zip_bundle(bundle_factory(tmp_path / "bundle", __version__), archive)
+    zip_bundle(bundle_factory(tmp_path / "bundle", __version__, with_ca=True), archive)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n")
     return tmp_path
@@ -225,7 +273,7 @@ def test_public_release_retry_uses_original_zip_after_feed_failure(public_releas
         publish_release(api, release_files)
     assert not api.writes
     archive = next(release_files.glob("*.zip"))
-    zip_bundle(bundle_factory(release_files / "rebuilt", __version__, b"different rebuilt executable"), archive)
+    zip_bundle(bundle_factory(release_files / "rebuilt", __version__, b"different rebuilt executable", with_ca=True), archive)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n")
     assert publish_release(api, release_files) == api.release["html_url"]
@@ -323,16 +371,27 @@ def test_release_records_source_and_keeps_patch_release_latest(release_files, ex
 
 def test_release_refuses_missing_source_before_api_writes(release_files, monkeypatch):
     from scripts.publish_release import publish_release
-    monkeypatch.delenv("GITHUB_SHA")
+    monkeypatch.delenv("UPDATER_SOURCE_SHA")
     with pytest.raises(UpdaterError, match="source commit"):
         publish_release(None, release_files)
 
 
-def test_release_tag_must_match_version(tmp_path, monkeypatch):
+def test_release_rejects_wrong_checkout(release_files, monkeypatch):
     from scripts.publish_release import publish_release
-    monkeypatch.setenv("GITHUB_REF", "refs/tags/updater-v0.0.0")
-    with pytest.raises(UpdaterError, match="tag"):
-        publish_release(None, tmp_path)
+    monkeypatch.setenv("UPDATER_SOURCE_SHA", "b" * 40)
+    with pytest.raises(UpdaterError, match="pinned source commit"):
+        publish_release(None, release_files)
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("GITHUB_EVENT_NAME", "schedule"), ("GITHUB_EVENT_NAME", "push"),
+    ("GITHUB_REF", "refs/heads/topic"), ("GITHUB_REPOSITORY", "duckfudge/eldewrito-dxvk-updater"),
+])
+def test_program_release_requires_manual_dispatch_on_patch_main(release_files, monkeypatch, name, value):
+    from scripts.publish_release import publish_release
+    monkeypatch.setenv(name, value)
+    with pytest.raises(UpdaterError, match="manually"):
+        publish_release(None, release_files)
 
 
 def test_release_audit_detects_token_across_read_boundary(tmp_path):

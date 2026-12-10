@@ -1,6 +1,7 @@
 """Consent-based portable program updates; no game files belong to this transaction."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -89,8 +90,10 @@ def load_job(job):
     safe_regular(job / "job.json", missing=False)
     obj = read_json((job / "job.json").read_bytes())
     fields = {"id", "target", "parent_pid", "parent_created", "release", "phase", "worker_pid", "worker_created", "error"}
-    if set(obj) != fields or obj["id"] != job.name or obj["phase"] not in PHASES:
+    if set(obj) not in (fields, fields | {"inventory_sha256"}) or obj["id"] != job.name or obj["phase"] not in PHASES:
         raise UpdaterError("The program recovery record is damaged.")
+    if "inventory_sha256" in obj and (not isinstance(obj["inventory_sha256"], str) or not HEX64.fullmatch(obj["inventory_sha256"])):
+        raise UpdaterError("Invalid program recovery inventory checksum.")
     ProgramRelease.parse(obj["release"])
     if not isinstance(obj["target"], str) or not Path(obj["target"]).is_absolute() or Path(obj["target"]).resolve() != Path(obj["target"]):
         raise UpdaterError("Invalid program destination.")
@@ -171,7 +174,8 @@ def prune_cache(cache, target):
         if not ID_PATTERN.fullmatch(job.name):
             continue
         try:
-            if (job / "broker.json").exists():
+            record = job / "broker.json"
+            if record.exists():
                 from .windows import admin_cache
                 data = read_broker(job)
                 if data["target"] != str(target) or process_alive(data["parent_pid"], data["parent_created"]):
@@ -180,6 +184,7 @@ def prune_cache(cache, target):
                 data = load_job(secured) if secured.exists() else None
                 owner = secured
             else:
+                record = job / "job.json"
                 data = load_job(job)
                 owner = job
             if (target / MARKER).exists():
@@ -212,7 +217,7 @@ def prune_cache(cache, target):
                     safe_regular(path, missing=False)
                     relative = path.relative_to(job).parts
                     if len(relative) == 1:
-                        if name not in {"job.json", "broker.json", "worker.json", "lock", "package.zip", "error.txt"} and not name.startswith(".writing-"):
+                        if name not in {"job.json", "broker.json", "worker.json", "lock", "package.zip", "error.txt", INVENTORY} and not name.startswith(".writing-"):
                             raise UpdaterError("Unexpected cache file; preserving the job.")
                     elif relative[0] not in {"runner", "payload", "backup"}:
                         raise UpdaterError("Unexpected cache directory; preserving the job.")
@@ -222,9 +227,12 @@ def prune_cache(cache, target):
                     if len(paths) > MAX_MEMBERS * 3 + 16:
                         raise UpdaterError("Unexpected cache size; preserving the job.")
             for path in paths:
-                path.unlink()
-            for path in sorted(directories, key=lambda p: len(p.parts), reverse=True):
+                if path != record:
+                    path.unlink()
+            for path in reversed(directories[1:]):
                 path.rmdir()
+            record.unlink()
+            job.rmdir()
         except (OSError, UpdaterError, psutil.Error):
             continue
 
@@ -274,7 +282,7 @@ def prepare_update(release, emit=lambda text, fraction=None: None, cancelled=lam
             raise UpdaterError("Program update cancelled. Nothing was replaced.")
         emit(f"If normal startup fails, open this saved recovery helper: {job / 'runner' / EXE}")
         return job, secured
-    client = program_client()
+    client = FeedClient()
     try:
         stage_job(job, target, release, parent, created, client, emit, cancelled)
     finally:
@@ -381,6 +389,17 @@ def staged_inventory(job, data):
         return parse_inventory(source.read(info))
 
 
+def recovery_inventory(job, data):
+    if "inventory_sha256" in data:
+        path = destination(job, INVENTORY)
+        if path.exists() and path.stat().st_size <= 1024 * 1024:
+            raw = path.read_bytes()
+            if hashlib.sha256(raw).hexdigest() == data["inventory_sha256"]:
+                return parse_inventory(raw)
+    # Older transactions, or a lost recovery inventory, can still use a verified ZIP.
+    return staged_inventory(job, data)
+
+
 def publish_program_marker(target, job):
     marker = target / MARKER
     pointer = {"job_id": job.name, "admin": job.parent != user_cache()}
@@ -415,11 +434,9 @@ def finish_program_marker(job, data):
             raise UpdaterError(message) from exc
 
 
-def recover_prepared_marker(job, data, old):
+def recover_prepared_marker(job, data):
     target = Path(data["target"])
     marker = target / MARKER
-    if read_inventory(job / "backup", verify=True) != old:
-        raise UpdaterError("The prepared program backup does not match the unchanged installation.")
     raw = marker.read_bytes()
     try:
         marker_matches(target, job)
@@ -429,17 +446,18 @@ def recover_prepared_marker(job, data, old):
         # A legacy partial pointer is recoverable only after its complete owner was written.
         if not raw.startswith(owner) or not expected.startswith(raw):
             raise UpdaterError("The recovery marker does not identify this prepared job. Keep the backup intact and use manual recovery.") from None
-        marker.unlink()
-        publish_program_marker(target, job)
+        if read_inventory(job / "backup", verify=True) != read_inventory(target, verify=True):
+            raise UpdaterError("The prepared program backup does not match the unchanged installation.")
+    # No installed file can have changed before the durable applying phase.
+    marker.unlink()
     save_job(job, data, "rolled_back")
-    finish_program_marker(job, data)
 
 
 def rollback_program(job, data):
     target = Path(data["target"])
     marker_matches(target, job)
     old = read_inventory(job / "backup", verify=True)
-    new = staged_inventory(job, data)
+    new = recovery_inventory(job, data)
     old_names = {row["path"] for row in old["files"]} | {INVENTORY}
     new_names = {row["path"] for row in new["files"]} | {INVENTORY}
     # Verify the complete backup before restoring any file.
@@ -468,6 +486,11 @@ def _apply_update(job, wait_for_startup, wait_for_parent):
     atomic_json(job / "job.json", data)
     wait_for_parent(data)
     data = load_job(job)
+    marker = target / MARKER
+    if data["phase"] == "failed" and marker.exists():
+        marker_matches(target, job)
+        marker.unlink()
+        return
     if data["phase"] in {"committed", "rolled_back"}:
         finish_program_marker(job, data)
         return
@@ -477,32 +500,22 @@ def _apply_update(job, wait_for_startup, wait_for_parent):
         return
     if data["phase"] != "prepared":
         return
-    marker = target / MARKER
     safe_regular(marker)
-    old = read_inventory(target, verify=True)
-    if old != read_inventory(job / "runner", verify=True):
-        raise UpdaterError("The installed program changed after preparation. Check again before updating.")
     if marker.exists():
-        recover_prepared_marker(job, data, old)
+        recover_prepared_marker(job, data)
         return
-    new = read_inventory(job / "payload", verify=True)
-    if new != staged_inventory(job, data) or new["version"] != data["release"]["version"]:
-        raise UpdaterError("The staged program version changed.")
-    if version_tuple(new["version"]) < version_tuple(old["version"]):
-        raise UpdaterError("Program updates cannot downgrade the installed version.")
-    old_names = {row["path"] for row in old["files"]} | {INVENTORY}
-    new_names = {row["path"] for row in new["files"]} | {INVENTORY}
-    for name in new_names - old_names:
-        if destination(target, name).exists():
-            raise UpdaterError(f"An unrelated file occupies {name}. Move it before updating the program.")
-    backup = job / "backup"
-    safe_regular(backup, directory=True)
-    backup.mkdir(exist_ok=True)
-    for name in sorted(old_names):
-        atomic_copy(destination(target, name), destination(backup, name, create=True))
-    read_inventory(backup, verify=True)
-    read_inventory(target, verify=True)
-    publish_program_marker(target, job)
+    try:
+        publish_program_marker(target, job)
+    except FileExistsError:
+        raise UpdaterError("Another program update owns this folder's recovery record.") from None
+    try:
+        old_names, new_names = prepare_replacement(job, data, target)
+    except Exception as exc:
+        # Validation and backup cannot modify the installed files.
+        save_job(job, data, "failed", str(exc))
+        marker_matches(target, job)
+        marker.unlink()
+        raise
     try:
         save_job(job, data, "applying")
         for name in sorted(new_names):
@@ -532,6 +545,36 @@ def _apply_update(job, wait_for_startup, wait_for_parent):
     finish_program_marker(job, data)
 
 
+def prepare_replacement(job, data, target):
+    old = read_inventory(target, verify=True)
+    if old != read_inventory(job / "runner", verify=True):
+        raise UpdaterError("The installed program changed after preparation. Check again before updating.")
+    new = read_inventory(job / "payload", verify=True)
+    if new != staged_inventory(job, data) or new["version"] != data["release"]["version"]:
+        raise UpdaterError("The staged program version changed.")
+    if version_tuple(new["version"]) < version_tuple(old["version"]):
+        raise UpdaterError("Program updates cannot downgrade the installed version.")
+    old_names = {row["path"] for row in old["files"]} | {INVENTORY}
+    new_names = {row["path"] for row in new["files"]} | {INVENTORY}
+    for name in new_names - old_names:
+        if destination(target, name).exists():
+            raise UpdaterError(f"An unrelated file occupies {name}. Move it before updating the program.")
+    backup = job / "backup"
+    safe_regular(backup, directory=True)
+    backup.mkdir(exist_ok=True)
+    for name in sorted(old_names):
+        atomic_copy(destination(target, name), destination(backup, name, create=True))
+    if read_inventory(backup, verify=True) != old:
+        raise UpdaterError("The installed program changed while creating its backup.")
+    inventory = job / INVENTORY
+    atomic_copy(destination(job / "payload", INVENTORY), inventory)
+    raw = inventory.read_bytes()
+    if parse_inventory(raw) != new:
+        raise UpdaterError("The staged program inventory changed.")
+    data["inventory_sha256"] = hashlib.sha256(raw).hexdigest()
+    return old_names, new_names
+
+
 def trusted_job(path, *, applying=False):
     job = Path(path)
     if not job.is_absolute() or job.resolve() != job or not ID_PATTERN.fullmatch(job.name):
@@ -557,8 +600,7 @@ def broker(job):
         raise UpdaterError("The restart broker must run without administrator privileges.")
     started, retried, child, startup_deadline = False, False, None, None
     grace = time.monotonic() + 3
-    deadline = time.monotonic() + 180
-    while time.monotonic() < deadline:
+    while True:
         data = load_job(job)
         target = Path(data["target"])
         phase = data["phase"]
@@ -574,7 +616,9 @@ def broker(job):
                     raise UpdaterError("The previous program was restored. " + data["error"])
                 return
         if phase == "failed":
-            raise UpdaterError(data["error"] or "Program preparation failed. No program files were replaced.")
+            if not (target / MARKER).exists():
+                raise UpdaterError(data["error"] or "Program preparation failed. No program files were replaced.")
+            marker_matches(target, job)
         active = worker_alive(job, data)
         if phase == "awaiting_startup" and not started and active:
             child = launch(target / EXE, ["--program-health", job.name])
@@ -595,11 +639,8 @@ def broker(job):
                 spawn_helper(job)
             else:
                 windows.run_elevated(job / "runner" / EXE, ["--program-start-admin", job])
-            # UAC consent may wait longer than the replacement deadline.
-            deadline = time.monotonic() + 180
             grace = time.monotonic() + 3
         time.sleep(0.2)
-    raise UpdaterError("Program replacement has not finished. Keep the update cache intact and close other updater windows.")
 
 
 def saved_runner_job(executable):

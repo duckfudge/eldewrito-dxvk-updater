@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -17,7 +18,7 @@ from dxvk_updater.model import version_tuple
 from scripts.build_windows import audit_archive
 from scripts.github_api import APIError, GitHub
 
-SUMMARY = "Fix offline Restore and Undo restore feedback, and keep the window usable when Windows display scaling changes."
+SUMMARY = "Protect patch backups and program recovery, improve offline and keyboard controls, and update the bundled HTTPS libraries."
 
 
 def publish_program(api, program):
@@ -65,12 +66,13 @@ def release_program(release, source):
 
 def publish_release(api, directory):
     tag = f"updater-v{__version__}"
-    ref = os.environ.get("GITHUB_REF", "")
-    if ref.startswith("refs/tags/") and ref != f"refs/tags/{tag}":
-        raise UpdaterError("The workflow tag does not match the application version.")
-    source = os.environ.get("GITHUB_SHA", "")
-    if not HEX40.fullmatch(source):
-        raise UpdaterError("Publish from the build workflow so a valid source commit is recorded.")
+    if (os.environ.get("GITHUB_REPOSITORY") != REPOSITORY or os.environ.get("GITHUB_REF") != "refs/heads/main"
+            or os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"):
+        raise UpdaterError("Publish the application manually from the patch repository's main branch.")
+    source = os.environ.get("UPDATER_SOURCE_SHA", "")
+    if not HEX40.fullmatch(source) or subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip() != source:
+        raise UpdaterError("The updater checkout must match the pinned source commit.")
     archive = directory / f"ElDewritoDXVKUpdater-{__version__}-windows-x64.zip"
     checksum = archive.with_suffix(".zip.sha256")
     audit_archive(archive)
@@ -132,8 +134,6 @@ if __name__ == "__main__":
     try:
         api = GitHub()
         print(publish_release(api, args.directory))
-        from scripts.publish_patch import publish
-        print(publish(api)[0])
     except Exception as exc:
         print(f"Release failed: {exc}", file=sys.stderr)
         raise SystemExit(1)

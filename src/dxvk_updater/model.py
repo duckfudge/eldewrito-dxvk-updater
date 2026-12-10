@@ -166,14 +166,50 @@ def validate_payload(name: str, data: bytes):
                 raise ValueError()
             table = offset + 24 + optional_size
             header_size = struct.unpack_from("<I", data, offset + 24 + 60)[0]
-            if optional_size < 96 or not 1 <= sections <= 96 or not table + 40 * sections <= header_size <= len(data):
+            if optional_size < 104 or not 1 <= sections <= 96 or not table + 40 * sections <= header_size <= len(data):
                 raise ValueError()
+            ranges = []
             for i in range(sections):
-                raw_size, raw_offset = struct.unpack_from("<II", data, table + 40 * i + 16)
+                rva, raw_size, raw_offset = struct.unpack_from("<III", data, table + 40 * i + 12)
                 if raw_size and (raw_offset < header_size or raw_offset + raw_size > len(data)):
                     raise ValueError()
+                ranges.append((rva, raw_size, raw_offset))
+
+            def file_offset(rva, size):
+                for start, length, raw in ranges:
+                    if start <= rva and rva + size <= start + length:
+                        return raw + (rva - start)
+                raise ValueError()
+
+            directories, export_rva, export_size = struct.unpack_from("<III", data, offset + 24 + 92)
+            if not directories or not export_rva or export_size < 40:
+                raise ValueError()
+            exports = file_offset(export_rva, 40)
+            functions, names, addresses, pointers, ordinals = struct.unpack_from("<5I", data, exports + 20)
+            if not 0 < names <= 65536 or not functions:
+                raise ValueError()
+            addresses = file_offset(addresses, functions * 4)
+            pointers = file_offset(pointers, names * 4)
+            ordinals = file_offset(ordinals, names * 2)
+            # ElDewrito's mtndew.dll imports this symbol from the renderer.
+            required = b"Direct3DCreate9\0"
+            for i in range(names):
+                name_rva = struct.unpack_from("<I", data, pointers + 4 * i)[0]
+                name_offset = file_offset(name_rva, 1)
+                if data.startswith(required, name_offset):
+                    file_offset(name_rva, len(required))
+                    ordinal = struct.unpack_from("<H", data, ordinals + 2 * i)[0]
+                    if ordinal >= functions:
+                        raise ValueError()
+                    address = struct.unpack_from("<I", data, addresses + 4 * ordinal)[0]
+                    if not address:
+                        raise ValueError()
+                    file_offset(address, 1)
+                    break
+            else:
+                raise ValueError()
         except (struct.error, ValueError):
-            raise UpdaterError("d3d9.dll must be a valid 32-bit Windows DLL.") from None
+            raise UpdaterError("d3d9.dll must be a valid 32-bit Windows DLL exporting Direct3DCreate9.") from None
     elif name == "dxvk.conf":
         try:
             text = data.decode("utf-8-sig")

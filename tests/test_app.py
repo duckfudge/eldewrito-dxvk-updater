@@ -1,5 +1,7 @@
 """Exercise queued UI outcomes without opening a window or making network calls."""
 import queue
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -23,7 +25,7 @@ class Widget:
 
 
 def ui(manifest):
-    app = SimpleNamespace(events=queue.Queue(), busy=True,
+    app = SimpleNamespace(events=queue.Queue(), cancel=threading.Event(), busy=True,
                           game="game", manifest=manifest, status=None, local_status=None, operation="check",
                           program=None, program_deferred=False, check_error="", closing=False)
     for name in ("check_button", "folder_button", "update_button", "repair_button",
@@ -32,6 +34,9 @@ def ui(manifest):
                  "file_list", "progress", "progress_text"):
         setattr(app, name, Widget())
     app._buttons = lambda: App._buttons(app)
+    app._fetch_feeds = lambda *args: App._fetch_feeds(app, *args)
+    app._compare = App._compare
+    app._cancel_feeds = lambda: App._cancel_feeds(app)
     app._render = lambda: App._render(app)
     app._program_offered = lambda: App._program_offered(app)
     app._log = lambda text: None
@@ -141,6 +146,69 @@ def test_offline_known_restore_point_remains_available(manifest):
     assert app.repair_button.options["state"] == "disabled"
 
 
+def poll_until(app, predicate):
+    deadline = time.monotonic() + 5
+    while not predicate():
+        assert time.monotonic() < deadline, "The UI worker did not finish"
+        App._poll(app)
+        time.sleep(.002)
+
+
+@pytest.mark.parametrize("action", ["restore", "close"])
+def test_blocked_feed_does_not_delay_local_action_or_start_another_request(monkeypatch, game, client, manifest, action):
+    app = ui(None)
+    app.game, app.busy = game, False
+    app._run = lambda op, work: App._run(app, op, work)
+    app.emit = lambda *args: None
+    engine = module.Installer(game, client, game_guard=lambda path: None)
+    engine.install(manifest)
+    started, release, closed = threading.Event(), threading.Event(), threading.Event()
+    destroyed, patch_calls = [], []
+    app.destroy = lambda: destroyed.append(True)
+    network = SimpleNamespace(fetch_manifest=lambda: patch_calls.append(True), close=closed.set)
+    def slow_program(_):
+        started.set()
+        assert release.wait(10)
+    monkeypatch.setattr(module, "FeedClient", lambda: network)
+    monkeypatch.setattr(module, "fetch_program", slow_program)
+    monkeypatch.setattr(module, "Installer", lambda *args: engine)
+    monkeypatch.setattr(module.messagebox, "askyesno", lambda *args, **kwargs: True)
+    App.check(app)
+    try:
+        poll_until(app, started.is_set)
+        assert app.restore_button.options["state"] == "normal"
+        if action == "close":
+            App._close(app)
+            assert destroyed == [True]
+        else:
+            App.restore(app)
+            poll_until(app, lambda: not app.busy)
+            assert app.status.undo_restore
+            assert app.badge.options["text"] == "RESTORE COMPLETE"
+    finally:
+        release.set()
+        assert closed.wait(5)
+    assert not patch_calls
+    assert app.events.empty()
+
+
+def test_stale_restore_refreshes_action_without_reversing_another_window(monkeypatch, game, client, manifest):
+    engine = module.Installer(game, client, game_guard=lambda path: None)
+    engine.install(manifest)
+    app = ui(None)
+    app.game, app.busy, app.local_status = game, False, engine.check()
+    app.emit = lambda *args: None
+    app._run = lambda op, work: App._run(app, op, work)
+    monkeypatch.setattr(module, "Installer", lambda *args: engine)
+    # Simulate another updater completing Restore during the confirmation.
+    monkeypatch.setattr(module.messagebox, "askyesno", lambda *args, **kwargs: engine.restore() or True)
+    App.restore(app)
+    poll_until(app, lambda: not app.busy)
+    assert app.badge.options["text"] == "ACTION NEEDED"
+    assert app.restore_button.options["text"] == "Undo restore"
+    assert not (game / "d3d9.dll").exists()
+
+
 def test_program_offer_precedes_patch_and_later_allows_compatible_patch(manifest):
     from dxvk_updater.engine import Status
     from dxvk_updater.program_update import ProgramRelease
@@ -231,7 +299,7 @@ def test_game_errors_preserve_program_offer_and_clear_patch_actions(monkeypatch,
     assert calls == ({
         "construct": ["construct", "program", "close"],
         "recover": ["construct", "recover", "program", "close"],
-        "after_feed": ["construct", "recover", "program", "patch", "after_feed", "close"],
+        "after_feed": ["construct", "recover", "program", "patch", "close", "after_feed"],
     }[failure])
     assert app.program == program
     assert app.manifest is app.status is app.local_status is None
@@ -277,7 +345,7 @@ def test_feed_errors_keep_independent_results(monkeypatch, game, manifest, faile
     monkeypatch.setattr(module, "fetch_program", fetch_program)
     monkeypatch.setattr(module, "game_support", lambda game: ("supported", True))
     run_check(app)
-    assert calls == ["local", "program", "patch", *(["compare"] if failed_feed == "program" else []), "close"]
+    assert calls == ["local", "program", "patch", "close", *(["compare"] if failed_feed == "program" else [])]
     if failed_feed == "program":
         assert app.program is None
         assert app.manifest == manifest and app.status == updated

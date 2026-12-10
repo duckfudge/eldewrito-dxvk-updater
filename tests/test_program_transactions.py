@@ -1,4 +1,5 @@
 """Faults around persisted boundaries must leave one recoverable program version."""
+import hashlib
 import json
 import shutil
 from pathlib import Path
@@ -6,13 +7,13 @@ from pathlib import Path
 import pytest
 
 from dxvk_updater import program_update as module
-from dxvk_updater.bundle import EXE, read_inventory
+from dxvk_updater.bundle import EXE, INVENTORY, read_inventory
 from dxvk_updater.model import UpdaterError
-from test_program_update import files, staged  # Reuse the real staged-package fixture.
+from test_program_update import add_owned, files, staged  # Reuse the real staged-package fixture.
 
 
 @pytest.mark.parametrize("boundary, final_phase", [
-    ("backup_first", "committed"),
+    ("backup_first", "rolled_back"),
     ("marker_before", "committed"),
     ("marker_after", "rolled_back"),
     ("applying_before", "rolled_back"),
@@ -140,6 +141,99 @@ def test_atomic_pointer_publication_never_overwrites_another_owner(staged):
         module.publish_program_marker(target, job)
     assert files(target) == before
     assert not list(target.glob("DXVKUpdater-pointer-*"))
+
+
+@pytest.mark.parametrize("damage", ["missing", "corrupt"])
+def test_interrupted_update_restores_without_incoming_zip(staged, zip_bundle, tmp_path, damage):
+    job, target, _ = staged
+    before = files(target)
+    extra = "_dxvk_updater/new-file.dat"
+    add_owned(job / "payload", extra, b"new runtime asset")
+    archive = zip_bundle(job / "payload", tmp_path / "expanded.zip")
+    shutil.copyfile(archive, job / "package.zip")
+    data = module.load_job(job)
+    data["release"].update(size=archive.stat().st_size, sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
+    module.save_job(job, data, "prepared")
+
+    def stop():
+        raise KeyboardInterrupt("power loss before startup")
+
+    with pytest.raises(KeyboardInterrupt):
+        module.apply_update(job, stop)
+    assert (target / extra).is_file()
+    if damage == "missing":
+        (job / "package.zip").unlink()
+    else:
+        (job / "package.zip").write_bytes(b"corrupt")
+    (job / "payload" / INVENTORY).unlink()
+    module.apply_update(job, lambda: pytest.fail("Recovery must use the backup"))
+    assert files(target) == before
+    assert module.load_job(job)["phase"] == "rolled_back"
+
+
+def test_damaged_recovery_inventory_falls_back_to_verified_archive(staged):
+    job, target, _ = staged
+    before = files(target)
+    def stop():
+        raise KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        module.apply_update(job, stop)
+    (job / INVENTORY).write_bytes(b"damaged")
+    module.apply_update(job, lambda: pytest.fail("Only rollback is pending"))
+    assert files(target) == before
+
+
+def test_destination_is_owned_during_backup_and_stale_job_cannot_commit(staged, monkeypatch, zip_bundle, tmp_path):
+    job, target, _ = staged
+    other = job.parent / ("b" * 32)
+    shutil.copytree(job, other)
+    data = module.load_job(job)
+    data["id"] = other.name
+    inventory = read_inventory(other / "payload")
+    inventory["version"] = "1.1.5"
+    (other / "payload" / INVENTORY).write_text(json.dumps(inventory))
+    package = zip_bundle(other / "payload", tmp_path / "older.zip")
+    shutil.copyfile(package, other / "package.zip")
+    data["release"].update(version="1.1.5", size=package.stat().st_size, sha256=hashlib.sha256(package.read_bytes()).hexdigest())
+    module.save_job(other, data, "prepared")
+    original = module.atomic_copy
+    overlapped = False
+
+    def copy(source, destination):
+        nonlocal overlapped
+        if not overlapped and destination.is_relative_to(job / "backup"):
+            overlapped = True
+            with pytest.raises(UpdaterError, match="does not identify"):
+                module.apply_update(other, lambda: pytest.fail("A competing job must not commit"))
+        original(source, destination)
+
+    monkeypatch.setattr(module, "atomic_copy", copy)
+    module.apply_update(job, lambda: True)
+    assert overlapped
+    committed = files(target)
+    assert read_inventory(target)["version"] == "1.2.0"
+    with pytest.raises(UpdaterError, match="changed after preparation"):
+        module.apply_update(other, lambda: pytest.fail("A stale job must not commit"))
+    assert files(target) == committed
+    assert module.load_job(job)["phase"] == "committed"
+
+
+def test_failed_validation_releases_locked_marker_on_retry(staged, monkeypatch):
+    job, target, _ = staged
+    (target / EXE).write_bytes(b"already changed")
+    before = files(target)
+    original = Path.unlink
+    def locked(path, *args, **kwargs):
+        if path == target / module.MARKER:
+            raise PermissionError("locked marker")
+        original(path, *args, **kwargs)
+    with monkeypatch.context() as injected:
+        injected.setattr(Path, "unlink", locked)
+        with pytest.raises(PermissionError, match="locked marker"):
+            module.apply_update(job, lambda: pytest.fail("validation must fail"))
+    assert module.load_job(job)["phase"] == "failed"
+    module.apply_update(job, lambda: pytest.fail("no replacement is pending"))
+    assert files(target) == before
 
 
 @pytest.mark.parametrize("partial", [False, True])
